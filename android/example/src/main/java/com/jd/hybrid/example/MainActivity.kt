@@ -1,236 +1,390 @@
-/*
- * MIT License
- *
- * Copyright (c) 2022 JD.com, Inc.
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
- *
- */
-package com.jd.hybrid.example
+package com.hf.cam
 
-import android.annotation.SuppressLint
-import android.content.Intent
+import android.app.Activity
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.opengl.GLSurfaceView
 import android.os.Bundle
-import android.view.Menu
-import android.view.MenuItem
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.util.Log
+import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
-import android.webkit.WebView
-import android.widget.Button
+import android.widget.LinearLayout
+import android.graphics.drawable.GradientDrawable
+import android.widget.RelativeLayout
 import android.widget.TextView
-import androidx.appcompat.app.AppCompatActivity
-import com.jd.jdcache.JDCacheLoader
-import com.jd.jdcache.JDCache
-import com.jd.jdcache.match.base.JDCacheResourceMatcher
-import com.jd.jdcache.service.base.FileState
-import com.jd.jdcache.service.base.JDCacheFileRepoDelegate
-import com.jd.jdcache.util.CoroutineHelper.launchCoroutine
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import java.text.SimpleDateFormat
-import java.util.*
-import java.util.concurrent.atomic.AtomicInteger
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity(), GLSurfaceView.Renderer, View.OnTouchListener {
 
-    companion object {
-        private const val TAG = "MainActivity"
-    }
+    private var glSurfaceView: GLSurfaceView? = null
+    private lateinit var scoreText: TextView
+    private lateinit var lvl1Text: TextView
+    private lateinit var lvl2Text: TextView
+    private var vibrator: Vibrator? = null
 
-    private var loaderKey: String? = null
-    private var preloadUrlHash: AtomicInteger = AtomicInteger(0)
-    private var preDownloadJob: Job? = null
-    private lateinit var tvLog: TextView
+    private var isReadyToRender = false
+    private var time = 0.0f
 
-    private val url: String
-        get() = Setting.settingData.url
+    // Game Physics
+    private var playerY = 0f
+    private var playerVelocity = 0f
+    private val gravity = 30f
+    private val bounceForce = 12f
+
+    // Tower State
+    private var towerRotation = 0f
+    private var towerRotationTarget = 0f
+    private var towerYOffset = 0f
+    private var targetTowerYOffset = 0f
+
+    private var lastTouchX = 0f
+
+    // Rings
+    class RingDef(val index: Int, var y: Float, val gapStart: Float, val gapEnd: Float, val dangerStart: Float, val dangerEnd: Float, var isBroken: Boolean, var passed: Boolean = false)
+    private val rings = mutableListOf<RingDef>()
+    private val ringSpacing = 3.0f // More depth between layers
+    private val maxRings = 20
+
+    private var level = 1
+    private var score = 0
+    private var combo = 0
+    private var isGameOver = false
+    private var isLevelComplete = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
 
-        setContentView(R.layout.activity_main)
-        setSupportActionBar(findViewById(R.id.toolbar))
+        val rootLayout = RelativeLayout(this)
+        rootLayout.setBackgroundColor(Color.parseColor("#FDFDFD")) // Very light background
 
-        tvLog = findViewById(R.id.tvLog)
-        findViewById<Button>(R.id.preload).setOnClickListener(::preload)
-        findViewById<Button>(R.id.openSysWeb).setOnClickListener(::openSysWeb)
-        findViewById<Button>(R.id.openJDCacheWeb).setOnClickListener(::openJDCacheWeb)
-        findViewById<Button>(R.id.openJDBridgeWeb).setOnClickListener(::openJDBridgeWeb)
+        try {
+            System.loadLibrary("nebula_engine")
+            glSurfaceView = GLSurfaceView(this).apply {
+                setEGLContextClientVersion(3)
+                setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+                setRenderer(this@MainActivity)
+                renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+                setOnTouchListener(this@MainActivity)
+            }
+            rootLayout.addView(glSurfaceView, RelativeLayout.LayoutParams.MATCH_PARENT, RelativeLayout.LayoutParams.MATCH_PARENT)
+        } catch (e: Throwable) {
+            Log.e("Nebula", "Failed to init GLSurfaceView or Load Library", e)
+        }
+
+        // Top Bar Layout
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            id = View.generateViewId()
+        }
+        val paramsTopBar = RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.MATCH_PARENT, RelativeLayout.LayoutParams.WRAP_CONTENT)
+        paramsTopBar.topMargin = 120
+        rootLayout.addView(topBar, paramsTopBar)
+
+        // Level 1
+        lvl1Text = TextView(this).apply {
+            text = "1"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            gravity = Gravity.CENTER
+            background = createCircleDrawable(Color.parseColor("#FF9800"))
+            layoutParams = LinearLayout.LayoutParams(80, 80)
+        }
+        topBar.addView(lvl1Text)
+
+        // Line
+        val line = View(this).apply {
+            setBackgroundColor(Color.parseColor("#FF9800"))
+            layoutParams = LinearLayout.LayoutParams(200, 10)
+        }
+        topBar.addView(line)
+
+        // Level 2
+        lvl2Text = TextView(this).apply {
+            text = "2"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            gravity = Gravity.CENTER
+            background = createCircleDrawable(Color.parseColor("#B0BEC5"))
+            layoutParams = LinearLayout.LayoutParams(80, 80)
+        }
+        topBar.addView(lvl2Text)
+
+        // Score Text
+        scoreText = TextView(this).apply {
+            text = "0"
+            setTextColor(Color.parseColor("#FF9800"))
+            textSize = 64f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setShadowLayer(4f, 0f, 4f, Color.parseColor("#40000000"))
+        }
+        val paramsScore = RelativeLayout.LayoutParams(RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT)
+        paramsScore.addRule(RelativeLayout.BELOW, topBar.id)
+        paramsScore.addRule(RelativeLayout.CENTER_HORIZONTAL)
+        paramsScore.topMargin = 60
+        rootLayout.addView(scoreText, paramsScore)
+
+        vibrator = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            val vibratorManager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+            vibratorManager.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        }
+
+        setContentView(rootLayout)
+        initGame()
     }
 
-    override fun onCreateOptionsMenu(menu: Menu): Boolean {
-        menuInflater.inflate(R.menu.main, menu)
-        return true
+    private fun createCircleDrawable(color: Int): GradientDrawable {
+        val drawable = GradientDrawable()
+        drawable.shape = GradientDrawable.OVAL
+        drawable.setColor(color)
+        return drawable
     }
 
-    override fun onOptionsItemSelected(item: MenuItem): Boolean {
-        if (item.itemId == R.id.action_settings) {
-            startActivity(Intent(this, SettingActivity::class.java))
+    private fun initGame(keepScore: Boolean = false) {
+        rings.clear()
+        playerY = 2f
+        playerVelocity = 0f
+        towerRotation = 0f
+        towerRotationTarget = 0f
+        towerYOffset = 0f
+        targetTowerYOffset = 0f
+        if (!keepScore) {
+            score = 0
+            level = 1
+        }
+        combo = 0
+        isGameOver = false
+        isLevelComplete = false
+        nezhaView.isFireMode = false
+
+        val numRings = Math.min(10 + level * 2, maxRings)
+        for (i in 0 until numRings) {
+            generateRing(i, level)
+        }
+
+        runOnUiThread {
+            scoreText.text = score.toString()
+            scoreText.setTextColor(Color.parseColor("#FF9800"))
+            lvl1Text.text = level.toString()
+            lvl2Text.text = (level + 1).toString()
+        }
+    }
+
+    private fun generateRing(index: Int, level: Int) {
+        val y = -index * ringSpacing
+
+        // First ring is safe, with a normal gap
+        if (index == 0) {
+            val ring = RingDef(index, y, 0f, 60f, 0f, 0f, false)
+            rings.add(ring)
+            if (isReadyToRender) glSurfaceView?.queueEvent { nativeInitRing(index, 0f, 60f, 0f, 0f) }
+            return
+        }
+
+        val gapSize = Math.max(50f, 100f - level * 5f) // Larger gaps
+        val gapStart = (Math.random() * 360).toFloat()
+        val gapEnd = (gapStart + gapSize) % 360f
+
+        val dangerSize = Math.min(180f, 40f + level * 10f)
+        val dangerStart = (gapEnd + 20f + Math.random() * 100f).toFloat() % 360f
+        val dangerEnd = (dangerStart + dangerSize) % 360f
+
+        val ring = RingDef(index, y, gapStart, gapEnd, dangerStart, dangerEnd, false)
+        rings.add(ring)
+
+        if (isReadyToRender) {
+            glSurfaceView?.queueEvent {
+                nativeInitRing(index, gapStart, gapEnd, dangerStart, dangerEnd)
+            }
+        }
+    }
+
+    override fun onTouch(v: View?, event: MotionEvent?): Boolean {
+        if (event == null || !isReadyToRender) return false
+        if (isGameOver) {
+            if (event.action == MotionEvent.ACTION_DOWN) {
+                initGame()
+            }
             return true
         }
-        return super.onOptionsItemSelected(item)
-    }
 
-    @SuppressLint("SetTextI18n")
-    private fun showLog(log: String, gapLine: Int = 0){
-        runOnUiThread {
-            val gapLineStr = if (gapLine > 0) {
-                val line = StringBuilder()
-                for (i in 1..gapLine) {
-                    line.append("\n")
-                }
-                line
-            } else {
-                ""
+        when (event.action) {
+            MotionEvent.ACTION_DOWN -> {
+                lastTouchX = event.x
             }
-            tvLog.text = "[${SimpleDateFormat.getTimeInstance().format(Date())}]" +
-                    "$log\n$gapLineStr${tvLog.text}"
-        }
-    }
-
-    private fun preload(v: View) {
-        //提前获取loader
-        url.let { url ->
-            if (MyApplication.userAgent.isNullOrEmpty()) {
-                val uaWebView = WebView(this)
-                MyApplication.userAgent = uaWebView.settings.userAgentString
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.x - lastTouchX
+                towerRotationTarget -= dx * 0.8f
+                lastTouchX = event.x
             }
-            val newUrlHash = url.hashCode()
-            val oldUrlHash = preloadUrlHash.getAndSet(newUrlHash)
-            if (oldUrlHash != newUrlHash) {
-                // finish previous preload process
-                loaderKey?.apply {
-                    JDCache.removeLoader(loaderKey)
-                    loaderKey = null
-                }
-                preDownloadJob?.apply {
-                    if (!isCompleted) {
-                        cancel(CancellationException("Switch to download another url."))
-                    }
-                }
-                // start a new preload process
-                // you can save the web's resources before loading and let the loader use them
-                if (!preDownloadFiles(url)){
-                    createJDCacheLoader(url)
-                }
-            } else {
-                showLog("Preload has been started.", 2)
-            }
-        }
-    }
-
-    private fun openSysWeb(v: View) {
-        val intent = Intent(this, WebActivity::class.java)
-        intent.putExtra("pageType", "system")
-        intent.putExtra("url", url)
-        startActivity(intent)
-    }
-
-    private fun openJDCacheWeb(v: View) {
-        val intent = Intent(this, WebActivity::class.java)
-        intent.putExtra("pageType", "JDCache")
-        intent.putExtra("url", url)
-        //获取或创建loader
-        val loader = JDCache.getLoader(loaderKey) ?: createJDCacheLoader(url)
-        loader?.key.let {
-            //把key传给WebActivity
-            intent.putExtra("loaderKey", it)
-        }
-        loaderKey = null
-        preloadUrlHash.set(0)
-        startActivity(intent)
-    }
-
-    private fun openJDBridgeWeb(v: View) {
-        val intent = Intent(this, WebActivity::class.java)
-        intent.putExtra("pageType", "JDBridge")
-        intent.putExtra("url", url)
-        startActivity(intent)
-    }
-
-    private fun createJDCacheLoader(url: String): JDCacheLoader? {
-        if (!Setting.settingData.enableJDCache) {
-            return null
-        }
-        // create loader, it may preload html if loader's preload is set to true
-        // normally, you can use JDCache.createDefaultLoader(url)
-        // to get a new loader with default matchers
-        val preloadHtml = Setting.settingData.preloadHtml
-        val loader = JDCacheLoader(url, matcherList = createJDCacheMatcherList())
-        loader.preloadHtml = preloadHtml
-        loader.init()
-        if (preloadHtml) {
-            showLog("Start to preload HTML file ($url)...")
-        }
-        loaderKey = loader.key
-        return loader
-    }
-
-    private fun createJDCacheMatcherList(): List<JDCacheResourceMatcher> {
-        val matcherList = JDCache.createDefaultResourceMatcherList()
-        if (Setting.settingData.useCustomMatcher) {
-            matcherList.addFirst(MyMatcher())
-        }
-        return matcherList
-    }
-
-    /**
-     * This will copy resource files from asset into app's data folder.
-     * It is to simulate the process of downloading resources from net.
-     *
-     * @return true: pre-download files started, false otherwise.
-     */
-    private fun preDownloadFiles(url: String): Boolean {
-        var assetFile: String? = null
-        var destFileDir: String? = null
-        when(url){
-            MyHybridParamsProvider.DEMO_PRELOAD_URL1 -> {
-                assetFile = MyHybridParamsProvider.DEMO_PRELOAD_FILE1_ASSET
-                destFileDir = MyHybridParamsProvider.DEMO_PRELOAD_FILE1_DIR
-            }
-            MyHybridParamsProvider.DEMO_PRELOAD_URL2 -> {
-                assetFile = MyHybridParamsProvider.DEMO_PRELOAD_FILE2_ASSET
-                destFileDir = MyHybridParamsProvider.DEMO_PRELOAD_FILE2_DIR
-            }
-        }
-        if (assetFile.isNullOrEmpty() || destFileDir.isNullOrEmpty()) {
-            // Only this website has local files in asset.
-            // You can produce these files using web project in nodejs directory.
-            showLog("There is no resource can be downloaded for this url ($url)", 2)
-            return false
-        }
-        showLog("Start to download resources for ($url)...", 2)
-        preDownloadJob = launchCoroutine{
-            doPreDownload(url, assetFile, destFileDir)
-            createJDCacheLoader(url)
-            preDownloadJob = null
         }
         return true
     }
 
-    private suspend fun doPreDownload(url: String, assetFile: String, destFileDir: String){
-        val fileRepo = JDCache.getService(JDCacheFileRepoDelegate::class.java)
-        fileRepo?.deleteRelativeFile(destFileDir)
-        val state = fileRepo?.saveFileFromAsset(assetFile, destFileDir)
-        if (state is FileState.Complete) {
-            showLog("Download finished successfully.")
-        } else {
-            showLog("Download failed.")
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        nativeSurfaceCreated()
+        isReadyToRender = true
+        for (ring in rings) {
+            nativeInitRing(ring.index, ring.gapStart, ring.gapEnd, ring.dangerStart, ring.dangerEnd)
         }
     }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        nativeSurfaceChanged(width, height)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        if (!isReadyToRender) return
+        val dt = 0.016f
+        time += dt
+
+        if (!isGameOver && !isLevelComplete) {
+            // Physics
+            playerVelocity -= gravity * dt
+            playerY += playerVelocity * dt
+
+            // Smooth rotation
+            towerRotation += (towerRotationTarget - towerRotation) * 15f * dt
+
+            // Collision Detection
+            var hitRing: RingDef? = null
+            for (ring in rings) {
+                if (!ring.isBroken && playerVelocity < 0 && playerY <= ring.y + 0.4f && playerY >= ring.y - 0.4f) {
+                    hitRing = ring
+                    break
+                }
+            }
+
+            if (hitRing != null) {
+                var playerAngle = (90f - towerRotation) % 360f
+                if (playerAngle < 0) playerAngle += 360f
+
+                val inGap = isAngleBetween(playerAngle, hitRing.gapStart, hitRing.gapEnd)
+                val inDanger = isAngleBetween(playerAngle, hitRing.dangerStart, hitRing.dangerEnd)
+
+                if (inGap) {
+                    // Fall through
+                    if (!hitRing.passed) {
+                        hitRing.passed = true
+                        score++
+                        combo++
+                        runOnUiThread { scoreText.text = score.toString() }
+                    }
+                } else if (inDanger) {
+                    if (combo >= 3) {
+                        // Break danger platform
+                        hitRing.isBroken = true
+                        combo = 0
+                        playerVelocity = bounceForce
+                        triggerVibration(100)
+                        nativeExplodeRing(hitRing.index)
+                    } else {
+                        // Die
+                        isGameOver = true
+                        triggerVibration(200)
+                        runOnUiThread {
+                            scoreText.text = "!"
+                            scoreText.setTextColor(Color.RED)
+                        }
+                    }
+                } else {
+                    // Bounce or Break
+                    if (combo >= 3) {
+                        hitRing.isBroken = true
+                        combo = 0
+                        playerVelocity = bounceForce
+                        triggerVibration(100)
+                        nativeExplodeRing(hitRing.index)
+                    } else {
+                        playerVelocity = bounceForce
+                        combo = 0
+                        playerY = hitRing.y + 0.4f
+                        triggerVibration(20)
+                        nativeAddSplatter(hitRing.y, towerRotation)
+                    }
+                }
+            }
+
+            // Level Complete Check
+            if (rings.isNotEmpty() && playerY < rings.last().y - 2f && !isLevelComplete) {
+                isLevelComplete = true
+                triggerVibration(500)
+                runOnUiThread {
+                    scoreText.text = "★"
+                    scoreText.setTextColor(Color.GREEN)
+                }
+                Thread {
+                    Thread.sleep(1500)
+                    runOnUiThread {
+                        level++
+                        initGame(keepScore = true)
+                    }
+                }.start()
+            }
+
+            // Camera follow - only move down, never up
+            val targetY = -playerY + 1.5f
+            if (targetY > targetTowerYOffset) {
+                targetTowerYOffset = targetY
+            }
+            towerYOffset += (targetTowerYOffset - towerYOffset) * 8f * dt
+        }
+
+        nativeSetPlayerY(playerY)
+        nativeSetTime(time)
+        nativeSetTowerState(towerRotation, towerYOffset)
+        nativeDrawFrame()
+    }
+
+    private fun isAngleBetween(angle: Float, start: Float, end: Float): Boolean {
+        if (start == end) return false
+        if (start < end) {
+            return angle in start..end
+        } else {
+            return angle >= start || angle <= end
+        }
+    }
+
+    private fun triggerVibration(duration: Long) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            vibrator?.vibrate(VibrationEffect.createOneShot(duration, VibrationEffect.DEFAULT_AMPLITUDE))
+        } else {
+            @Suppress("DEPRECATION")
+            vibrator?.vibrate(duration)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        glSurfaceView?.onResume()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        glSurfaceView?.onPause()
+    }
+
+    private external fun nativeSetPlayerY(y: Float)
+    private external fun nativeAddSplatter(y: Float, rotation: Float)
+    private external fun nativeSurfaceCreated()
+    private external fun nativeSurfaceChanged(width: Int, height: Int)
+    private external fun nativeSurfaceDestroyed()
+    private external fun nativeSetTime(time: Float)
+    private external fun nativeSetTowerState(rotation: Float, yOffset: Float)
+    private external fun nativeInitRing(index: Int, gapStart: Float, gapEnd: Float, dangerStart: Float, dangerEnd: Float)
+    private external fun nativeExplodeRing(index: Int)
+    private external fun nativeDrawFrame()
 }
